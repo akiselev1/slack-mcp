@@ -440,10 +440,96 @@ async def replace_user_mentions(text: str) -> str:
     return text
 
 
+def _render_block_text(blocks: list[Any] | None) -> str:
+    """Flatten text a bot put in ``blocks``.
+
+    Some apps (and Slack's workflow builder) leave ``text`` empty and carry the
+    body in block objects, so the compact renderer printed ``[ts] @: ``.
+    """
+    parts: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+
+    def walk_rich_text(elements: Any) -> None:
+        for element in elements or []:
+            if not isinstance(element, dict):
+                continue
+            kind = element.get("type")
+            if kind == "text":
+                add(element.get("text"))
+            elif kind == "link":
+                add(element.get("url"))
+            elif kind in ("user", "channel"):
+                add(element.get("user_id") or element.get("channel_id"))
+            else:
+                walk_rich_text(element.get("elements"))
+
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind in ("section", "header"):
+            text = block.get("text")
+            if isinstance(text, dict):
+                add(text.get("text"))
+            for field in block.get("fields") or []:
+                if isinstance(field, dict):
+                    add(field.get("text"))
+        elif kind == "context":
+            for element in block.get("elements") or []:
+                if isinstance(element, dict):
+                    add(element.get("text"))
+        elif kind == "rich_text":
+            walk_rich_text(block.get("elements"))
+
+    return "\n".join(parts)
+
+
+def _render_attachment_text(attachments: list[Any] | None) -> str:
+    """Flatten attachment title, text and fields.
+
+    Alertmanager renders its Slack config into attachments, so a firing alert
+    arrives with an empty ``text`` and everything readable in here.
+    """
+    parts: list[str] = []
+    for attachment in attachments or []:
+        if not isinstance(attachment, dict):
+            continue
+        for key in ("pretext", "title", "text", "fallback"):
+            value = attachment.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(value.strip())
+        for field in attachment.get("fields") or []:
+            if not isinstance(field, dict):
+                continue
+            title = field.get("title")
+            value = field.get("value")
+            if title and value:
+                parts.append(f"{title}: {value}")
+            elif value:
+                parts.append(str(value))
+    return "\n".join(parts)
+
+
+def _message_body(message: dict[str, Any]) -> str:
+    """Return the readable body of a message, wherever Slack stored it."""
+    text = message.get("text") or ""
+    parts = [text.strip()] if text.strip() else []
+    for rendered in (
+        _render_block_text(message.get("blocks")),
+        _render_attachment_text(message.get("attachments")),
+    ):
+        if rendered and all(rendered not in seen for seen in parts):
+            parts.append(rendered)
+    return "\n".join(parts)
+
+
 async def filter_message_fields(message: dict[str, Any]) -> dict[str, Any] | str:
     """Filter message to only essential fields to reduce token usage."""
     # Extract essential fields
-    text = message.get("text", "")
+    text = _message_body(message)
     user_id = message.get("user", "")
     ts = message.get("ts", "")
     thread_ts = message.get("thread_ts", "")
@@ -455,6 +541,13 @@ async def filter_message_fields(message: dict[str, Any]) -> dict[str, Any] | str
 
     # Get user handle instead of ID
     user_handle = await get_user_handle(user_id) if user_id else ""
+    if not user_handle:
+        # Webhook and bot posts carry no user id. Alertmanager sets username;
+        # Slack apps set bot_profile.name.
+        bot_profile = message.get("bot_profile")
+        user_handle = message.get("username") or (
+            bot_profile.get("name", "") if isinstance(bot_profile, dict) else ""
+        )
 
     # Replace user mentions in text with handles
     text = await replace_user_mentions(text)
